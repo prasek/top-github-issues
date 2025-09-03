@@ -557,7 +557,7 @@ def main():
         return
 
     fieldnames = [
-        "overall_ranking","issue_name","issue_url","ai_summary","repo","issue_number","author",
+        "overall_ranking","repo","issue_number","issue_name","issue_url","ai_summary","author",
         "created_at","updated_at","labels","comments_count",
         "reactions_THUMBS_UP","reactions_THUMBS_DOWN","reactions_ROCKET","reactions_HOORAY",
         "reactions_EYES","reactions_HEART","reactions_LAUGH","reactions_CONFUSED",
