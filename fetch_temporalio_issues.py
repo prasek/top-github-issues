@@ -279,68 +279,130 @@ def score_issue(repo: str, issue: dict, comment_reacts_total: int):
     return score, total_discussion, reactions_breakdown, caps_hits
 
 def generate_ai_summary(client: OpenAI, issue: dict, comments: List[dict], reactions_breakdown: dict, verbose: bool = False) -> str:
-    """Generate AI summary of issue including content, comments, and reactions."""
-    try:
-        # Prepare content for summarization
-        title = issue.get("title", "")
-        body = issue.get("bodyText", "")[:2000]  # Limit body length
-        labels = [l["name"] for l in (issue.get("labels", {}) or {}).get("nodes", [])]
-        
-        # Include top comments (limit to avoid token limits)
-        comment_texts = []
-        for comment in comments[:5]:  # Only top 5 comments
-            comment_body = comment.get("bodyText", "")
-            if comment_body and len(comment_body) > 20:  # Only meaningful comments
-                comment_texts.append(comment_body[:300])  # Limit comment length
-        
-        # Prepare reaction summary
-        total_reactions = sum(reactions_breakdown.values())
-        reaction_summary = ""
-        if total_reactions > 0:
-            top_reactions = [(k.replace("_", " ").title(), v) for k, v in reactions_breakdown.items() if v > 0]
-            top_reactions.sort(key=lambda x: x[1], reverse=True)
-            reaction_summary = f" Reactions: {', '.join([f'{v} {k}' for k, v in top_reactions[:3]])}"
-        
-        # Create prompt
-        content_parts = [f"Title: {title}"]
-        if body.strip():
-            content_parts.append(f"Description: {body}")
-        if labels:
-            content_parts.append(f"Labels: {', '.join(labels)}")
-        if comment_texts:
-            content_parts.append(f"Key Comments: {' | '.join(comment_texts)}")
-        if reaction_summary:
-            content_parts.append(reaction_summary)
-        
-        content = "\n".join(content_parts)
-        
-        prompt = f"""Summarize this GitHub issue in exactly 500 characters or less. Focus on the core problem, proposed solution, and current status. Be concise and technical.
+    """Generate structured 4-line AI summary of issue including content, comments, and reactions with retry logic."""
+    max_retries = 5
+    base_delay = 1.0  # Base delay in seconds
+    
+    # Prepare content for summarization (do this once, outside the retry loop)
+    title = issue.get("title", "")
+    body = issue.get("bodyText", "")[:2000]  # Limit body length
+    labels = [l["name"] for l in (issue.get("labels", {}) or {}).get("nodes", [])]
+    
+    # Include top comments (limit to avoid token limits)
+    comment_texts = []
+    for comment in comments[:5]:  # Only top 5 comments
+        comment_body = comment.get("bodyText", "")
+        if comment_body and len(comment_body) > 20:  # Only meaningful comments
+            comment_texts.append(comment_body[:300])  # Limit comment length
+    
+    # Prepare reaction summary
+    total_reactions = sum(reactions_breakdown.values())
+    reaction_summary = ""
+    if total_reactions > 0:
+        top_reactions = [(k.replace("_", " ").title(), v) for k, v in reactions_breakdown.items() if v > 0]
+        top_reactions.sort(key=lambda x: x[1], reverse=True)
+        reaction_summary = f" Reactions: {', '.join([f'{v} {k}' for k, v in top_reactions[:3]])}"
+    
+    # Create prompt
+    content_parts = [f"Title: {title}"]
+    if body.strip():
+        content_parts.append(f"Description: {body}")
+    if labels:
+        content_parts.append(f"Labels: {', '.join(labels)}")
+    if comment_texts:
+        content_parts.append(f"Key Comments: {' | '.join(comment_texts)}")
+    if reaction_summary:
+        content_parts.append(reaction_summary)
+    
+    content = "\n".join(content_parts)
+    
+    prompt = f"""
+
+You are an expert product manager. Analyze a GitHub issue and output exactly four sentences in exactly this order:
+
+1. Problem → Use the issue title verbatim or cleaned up as a direct one-sentence summary. No labels or prefixes.
+2. Impact → One-sentence impact of the issue (so a product manager can understand the issue and prioritize it), prefixed with "Impact:".
+3. Solution → One-sentence summary of the most proposed solution, prefixed with "Ask:".
+4. Status → One-sentence summary of the current status, including discussion or reactions, prefixed with "Status:".
+
+Formatting rules (must be followed):
+- Each sentence must be on its own line, separated by a single newline character (`\n`).
+- Do not insert blank lines between sentences — no extra line spacing, only one newline between each sentence.
+- The output must be suitable for direct pasting into a Google Sheet cell, with four clean lines.
+- Do not use quotes, brackets, bullets, numbering, or extra blank lines.
+- Do not include escaped `\n` — write real newlines.
+- Output only the four sentences, nothing before or after.
+- Do NOT prefix lines with bullets, dashes, or numbering (e.g., no "1.", "•", "-").
+
+Content rules (must be followed):
+- Eliminate boilerplate phrases such as "The issue discusses", "This issue requests", "Users need to", "User is asking for", "The problem is that".
+- Each sentence must add unique information and not repeat context.
+
+Output should be product-oriented, information-dense, easy to scan across many issues, and formatted with exactly four sentences in the specified order, separated by newlines.
 
 {content}
 
-Summary (max 500 chars):"""
-        
-        if verbose:
-            print(f"[AI] Generating summary for issue: {title[:50]}...", file=sys.stderr)
-        
-        response = client.chat.completions.create(
-            model="gpt-3.5-turbo",
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=150,
-            temperature=0.3
-        )
-        
-        summary = response.choices[0].message.content.strip()
-        # Ensure we don't exceed 500 characters
-        if len(summary) > 500:
-            summary = summary[:497] + "..."
+Summary (exact 4 lines, each one sentence, each sentence ends with a newline character):"""
+    
+    # Retry logic with exponential backoff
+    for attempt in range(max_retries):
+        try:
+            if verbose and attempt > 0:
+                print(f"[AI] Retry attempt {attempt + 1} for issue: {title[:50]}...", file=sys.stderr)
+            elif verbose:
+                print(f"[AI] Generating summary for issue: {title[:50]}...", file=sys.stderr)
             
-        return summary
-        
-    except Exception as e:
-        if verbose:
-            print(f"[AI] Error generating summary: {e}", file=sys.stderr)
-        return "AI summary generation failed"
+            response = client.chat.completions.create(
+                model="gpt-4o-mini",
+                messages=[{"role": "user", "content": prompt}],
+                max_tokens=300,
+                temperature=0.2,
+                timeout=30  # Add timeout to prevent hanging
+            )
+            
+            summary = response.choices[0].message.content.strip()
+            # Remove any leading/trailing whitespace and ensure proper formatting
+            # The new prompt format requests exactly 4 lines, so no character limit needed
+                
+            if verbose and attempt > 0:
+                print(f"[AI] Success on attempt {attempt + 1}", file=sys.stderr)
+                
+            return summary
+            
+        except Exception as e:
+            # Calculate delay for exponential backoff
+            delay = base_delay * (2 ** attempt)
+            
+            if verbose:
+                print(f"[AI] Attempt {attempt + 1} failed: {str(e)[:100]}...", file=sys.stderr)
+            
+            # Check if this is the last attempt
+            if attempt == max_retries - 1:
+                if verbose:
+                    print(f"[AI] All {max_retries} attempts failed for issue: {title[:50]}...", file=sys.stderr)
+                return f"AI summary failed after {max_retries} attempts"
+            
+            # Specific handling for different error types
+            error_str = str(e).lower()
+            if "rate limit" in error_str or "quota" in error_str:
+                # For rate limit errors, use longer delays
+                delay = min(delay * 2, 60)  # Cap at 60 seconds
+                if verbose:
+                    print(f"[AI] Rate limit detected, waiting {delay:.1f}s before retry", file=sys.stderr)
+            elif "timeout" in error_str or "connection" in error_str:
+                # For network errors, shorter delays
+                delay = min(delay, 10)  # Cap at 10 seconds
+                if verbose:
+                    print(f"[AI] Network error detected, waiting {delay:.1f}s before retry", file=sys.stderr)
+            else:
+                if verbose:
+                    print(f"[AI] Unknown error, waiting {delay:.1f}s before retry", file=sys.stderr)
+            
+            # Wait before retrying
+            time.sleep(delay)
+    
+    # This should never be reached due to the logic above, but just in case
+    return "AI summary generation failed"
 
 def fetch_all(org: str, token: str, openai_api_key: str=None, include_archived: bool=False, only_public: bool=True, max_repos: int=None, max_issues_per_repo: int=None, deep: bool=True, verbose: bool=False):
     #repos = rest_list_repos(token, org, only_public=only_public, include_archived=include_archived, max_repos=max_repos, verbose=verbose)
