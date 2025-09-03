@@ -30,8 +30,13 @@ REACTION_WEIGHTS = {
 #    "api", "api-go", "cli", "server", "web", "ui", "tctl", "temporalite"
 #}
 
+# CORE_REPOS = {
+#    "features"
+# }
+
 CORE_REPOS = {
-    "features"
+    "features", "temporal", "sdk-core", "sdk-go", "sdk-java", "sdk-typescript", "sdk-python",
+    "api", "api-go", "cli", "server", "web", "ui", "tctl", "temporalite"
 }
 
 CAPABILITY_PATTERNS = {
