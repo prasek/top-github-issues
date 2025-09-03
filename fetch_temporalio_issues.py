@@ -11,6 +11,7 @@ def dbg(enabled, *args):
 from datetime import datetime
 from typing import Dict, Any, List, Tuple
 import requests
+from openai import OpenAI
 
 GITHUB_API_URL = "https://api.github.com/graphql"
 
@@ -31,12 +32,12 @@ REACTION_WEIGHTS = {
 #}
 
 # CORE_REPOS = {
-#    "features"
+#    "features", "temporal", "sdk-core", "sdk-go", "sdk-java", "sdk-typescript", "sdk-python",
+#    "api", "api-go", "cli", "server", "web", "ui", "tctl", "temporalite"
 # }
 
 CORE_REPOS = {
-    "features", "temporal", "sdk-core", "sdk-go", "sdk-java", "sdk-typescript", "sdk-python",
-    "api", "api-go", "cli", "server", "web", "ui", "tctl", "temporalite"
+    "features"
 }
 
 CAPABILITY_PATTERNS = {
@@ -201,6 +202,7 @@ query($owner:String!, $name:String!, $number:Int!, $cursor:String) {
         nodes {
           author { login }
           createdAt
+          bodyText
           reactions(content: THUMBS_UP) { totalCount }
           r_thumbsDown: reactions(content: THUMBS_DOWN) { totalCount }
           r_rocket: reactions(content: ROCKET) { totalCount }
@@ -276,9 +278,80 @@ def score_issue(repo: str, issue: dict, comment_reacts_total: int):
     total_discussion = int(comments_count + sum(reactions_breakdown.values()) + comment_reacts_total)
     return score, total_discussion, reactions_breakdown, caps_hits
 
-def fetch_all(org: str, token: str, include_archived: bool=False, only_public: bool=True, max_repos: int=None, max_issues_per_repo: int=None, deep: bool=True, verbose: bool=False):
+def generate_ai_summary(client: OpenAI, issue: dict, comments: List[dict], reactions_breakdown: dict, verbose: bool = False) -> str:
+    """Generate AI summary of issue including content, comments, and reactions."""
+    try:
+        # Prepare content for summarization
+        title = issue.get("title", "")
+        body = issue.get("bodyText", "")[:2000]  # Limit body length
+        labels = [l["name"] for l in (issue.get("labels", {}) or {}).get("nodes", [])]
+        
+        # Include top comments (limit to avoid token limits)
+        comment_texts = []
+        for comment in comments[:5]:  # Only top 5 comments
+            comment_body = comment.get("bodyText", "")
+            if comment_body and len(comment_body) > 20:  # Only meaningful comments
+                comment_texts.append(comment_body[:300])  # Limit comment length
+        
+        # Prepare reaction summary
+        total_reactions = sum(reactions_breakdown.values())
+        reaction_summary = ""
+        if total_reactions > 0:
+            top_reactions = [(k.replace("_", " ").title(), v) for k, v in reactions_breakdown.items() if v > 0]
+            top_reactions.sort(key=lambda x: x[1], reverse=True)
+            reaction_summary = f" Reactions: {', '.join([f'{v} {k}' for k, v in top_reactions[:3]])}"
+        
+        # Create prompt
+        content_parts = [f"Title: {title}"]
+        if body.strip():
+            content_parts.append(f"Description: {body}")
+        if labels:
+            content_parts.append(f"Labels: {', '.join(labels)}")
+        if comment_texts:
+            content_parts.append(f"Key Comments: {' | '.join(comment_texts)}")
+        if reaction_summary:
+            content_parts.append(reaction_summary)
+        
+        content = "\n".join(content_parts)
+        
+        prompt = f"""Summarize this GitHub issue in exactly 500 characters or less. Focus on the core problem, proposed solution, and current status. Be concise and technical.
+
+{content}
+
+Summary (max 500 chars):"""
+        
+        if verbose:
+            print(f"[AI] Generating summary for issue: {title[:50]}...", file=sys.stderr)
+        
+        response = client.chat.completions.create(
+            model="gpt-3.5-turbo",
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=150,
+            temperature=0.3
+        )
+        
+        summary = response.choices[0].message.content.strip()
+        # Ensure we don't exceed 500 characters
+        if len(summary) > 500:
+            summary = summary[:497] + "..."
+            
+        return summary
+        
+    except Exception as e:
+        if verbose:
+            print(f"[AI] Error generating summary: {e}", file=sys.stderr)
+        return "AI summary generation failed"
+
+def fetch_all(org: str, token: str, openai_api_key: str=None, include_archived: bool=False, only_public: bool=True, max_repos: int=None, max_issues_per_repo: int=None, deep: bool=True, verbose: bool=False):
     #repos = rest_list_repos(token, org, only_public=only_public, include_archived=include_archived, max_repos=max_repos, verbose=verbose)
     repos = CORE_REPOS
+
+    # Initialize OpenAI client if API key is provided
+    openai_client = None
+    if openai_api_key:
+        openai_client = OpenAI(api_key=openai_api_key)
+        if verbose:
+            print("[info] OpenAI client initialized for AI summarization", file=sys.stderr)
 
     if verbose:
         print(f"[info] repos to scan: {len(repos)}", file=sys.stderr)
@@ -302,6 +375,8 @@ def fetch_all(org: str, token: str, include_archived: bool=False, only_public: b
             for issue in nodes:
                 number = issue["number"]
                 comment_reacts_total = 0
+                all_comments = []  # Store comment data for AI summary
+                
                 if deep:
                     c_cursor = None
                     while True:
@@ -312,6 +387,9 @@ def fetch_all(org: str, token: str, include_archived: bool=False, only_public: b
                         if not comments:
                             break
                         for c in comments["nodes"] or []:
+                            # Store comment data for AI summary
+                            all_comments.append(c)
+                            
                             comment_reacts_total += (
                                 (c.get("reactions") or {}).get("totalCount", 0) +
                                 (c.get("r_thumbsDown") or {}).get("totalCount", 0) +
@@ -328,12 +406,18 @@ def fetch_all(org: str, token: str, include_archived: bool=False, only_public: b
 
                 score, total_discussion, reactions_breakdown, caps_hits = score_issue(repo, issue, comment_reacts_total)
                 labels = [l["name"] for l in (issue.get("labels", {}) or {}).get("nodes", [])]
+                
+                # Generate AI summary if OpenAI client is available
+                ai_summary = ""
+                if openai_client:
+                    ai_summary = generate_ai_summary(openai_client, issue, all_comments, reactions_breakdown, verbose)
 
                 rows.append({
                     "repo": repo,
                     "issue_number": number,
                     "issue_name": normalize(issue.get("title")),
                     "issue_url": issue.get("url"),
+                    "ai_summary": ai_summary,
                     "author": (issue.get("author") or {}).get("login"),
                     "created_at": issue.get("createdAt"),
                     "updated_at": issue.get("updatedAt"),
@@ -378,6 +462,8 @@ def main():
     ap.add_argument("--max-issues-per-repo", type=int, default=None)
     ap.add_argument("--verbose", action="store_true", default=False)
     ap.add_argument("--dry-run", action="store_true", default=False)
+    ap.add_argument("--enable-ai-summary", action="store_true", default=False, 
+                    help="Enable AI summarization (requires OPENAI_API_KEY environment variable)")
     args = ap.parse_args()
 
     token = os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
@@ -385,9 +471,17 @@ def main():
         print("ERROR: Set GITHUB_TOKEN (or GH_TOKEN) environment variable.", file=sys.stderr)
         sys.exit(1)
 
+    openai_api_key = None
+    if args.enable_ai_summary:
+        openai_api_key = os.getenv("OPENAI_API_KEY")
+        if not openai_api_key:
+            print("ERROR: Set OPENAI_API_KEY environment variable when using --enable-ai-summary.", file=sys.stderr)
+            sys.exit(1)
+
     rows = fetch_all(
         org=args.org,
         token=token,
+        openai_api_key=openai_api_key,
         include_archived=args.include_archived,
         only_public=args.only_public,
         max_repos=args.max_repos,
@@ -401,7 +495,7 @@ def main():
         return
 
     fieldnames = [
-        "overall_ranking","issue_name","issue_url","repo","issue_number","author",
+        "overall_ranking","issue_name","issue_url","ai_summary","repo","issue_number","author",
         "created_at","updated_at","labels","comments_count",
         "reactions_THUMBS_UP","reactions_THUMBS_DOWN","reactions_ROCKET","reactions_HOORAY",
         "reactions_EYES","reactions_HEART","reactions_LAUGH","reactions_CONFUSED",
