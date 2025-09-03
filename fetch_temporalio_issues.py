@@ -26,19 +26,13 @@ REACTION_WEIGHTS = {
     "THUMBS_DOWN": -1.0,
 }
 
-# CORE_REPOS = {
-#    "temporal", "sdk-core", "sdk-go", "sdk-java", "sdk-typescript", "sdk-python",
-#    "api", "api-go", "cli", "server", "web", "ui", "tctl", "temporalite"
-#}
-
-# CORE_REPOS = {
-#    "features", "temporal", "sdk-core", "sdk-go", "sdk-java", "sdk-typescript", "sdk-python",
-#    "api", "api-go", "cli", "server", "web", "ui", "tctl", "temporalite"
-# }
-
 CORE_REPOS = {
-    "features"
+    "temporal"
 }
+
+# CORE_REPOS = {
+#    "features", "temporal", "sdk-go", "sdk-java", "sdk-typescript", "sdk-python", "sdk-dotnet", "sdk-ruby", "sdk-core", "cli", "api", "cloud-api", "ui", "cloud-ui", "tctl", "temporalite"
+# }
 
 CAPABILITY_PATTERNS = {
     "snapshot_or_continue_as_new_inherit": r"(snapshot|continue-?as-?new).*(inherit|carry).*?(activities|child|children|signals?|updates?|inbox)",
@@ -62,24 +56,95 @@ CAPABILITY_PATTERNS = {
 }
 CAPABILITY_BOOST = 6.0
 
-def gql(token: str, query: str, variables: Dict[str, Any], verbose: bool=False) -> Dict[str, Any]:
+def gql(token: str, query: str, variables: Dict[str, Any], verbose: bool=False, max_retries: int=5) -> Dict[str, Any]:
+    """Execute GraphQL query with retry logic for network and API errors."""
+    base_delay = 1.0
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     payload = {"query": query, "variables": variables}
-    r = requests.post(GITHUB_API_URL, headers=headers, json=payload, timeout=60)
-    if verbose:
-        print(f"GraphQL status: {r.status_code}", file=sys.stderr)
-        if r.status_code != 200:
-            print(r.text[:500], file=sys.stderr)
-    r.raise_for_status()
-    data = r.json()
-    if "errors" in data:
-        raise RuntimeError(f"GraphQL error: {data['errors']}")
-    return data["data"]
+    
+    for attempt in range(max_retries):
+        try:
+            if verbose and attempt > 0:
+                print(f"[GitHub] Retry attempt {attempt + 1} for GraphQL query", file=sys.stderr)
+            
+            r = requests.post(GITHUB_API_URL, headers=headers, json=payload, timeout=60)
+            
+            if verbose:
+                print(f"GraphQL status: {r.status_code}", file=sys.stderr)
+                if r.status_code != 200:
+                    print(r.text[:500], file=sys.stderr)
+            
+            # Handle rate limiting with specific retry logic
+            if r.status_code == 403:
+                # Check if it's a rate limit issue
+                rate_limit_remaining = r.headers.get('X-RateLimit-Remaining', '0')
+                if rate_limit_remaining == '0':
+                    reset_time = r.headers.get('X-RateLimit-Reset')
+                    if reset_time and attempt < max_retries - 1:
+                        reset_timestamp = int(reset_time)
+                        current_time = int(time.time())
+                        wait_time = max(reset_timestamp - current_time + 5, 60)  # Add 5s buffer, min 60s
+                        if verbose:
+                            print(f"[GitHub] Rate limit hit, waiting {wait_time}s until reset", file=sys.stderr)
+                        time.sleep(min(wait_time, 300))  # Cap at 5 minutes
+                        continue
+            
+            r.raise_for_status()
+            data = r.json()
+            
+            if "errors" in data:
+                # Some GraphQL errors might be retryable
+                error_messages = [str(err) for err in data['errors']]
+                error_text = ' '.join(error_messages).lower()
+                
+                if any(keyword in error_text for keyword in ['timeout', 'server error', 'internal error', 'unavailable']):
+                    if attempt < max_retries - 1:
+                        delay = base_delay * (2 ** attempt)
+                        if verbose:
+                            print(f"[GitHub] Retryable GraphQL error, waiting {delay:.1f}s: {error_text[:100]}", file=sys.stderr)
+                        time.sleep(delay)
+                        continue
+                
+                raise RuntimeError(f"GraphQL error: {data['errors']}")
+            
+            if verbose and attempt > 0:
+                print(f"[GitHub] GraphQL success on attempt {attempt + 1}", file=sys.stderr)
+            
+            return data["data"]
+            
+        except requests.exceptions.RequestException as e:
+            delay = base_delay * (2 ** attempt)
+            
+            if verbose:
+                print(f"[GitHub] Attempt {attempt + 1} failed: {str(e)[:100]}...", file=sys.stderr)
+            
+            if attempt == max_retries - 1:
+                if verbose:
+                    print(f"[GitHub] All {max_retries} GraphQL attempts failed", file=sys.stderr)
+                raise RuntimeError(f"GitHub GraphQL API failed after {max_retries} attempts: {str(e)}")
+            
+            # Handle different types of network errors
+            error_str = str(e).lower()
+            if any(keyword in error_str for keyword in ['dns', 'resolve', 'nodename', 'connection']):
+                # DNS/connection errors - longer delays
+                delay = min(delay * 2, 30)
+                if verbose:
+                    print(f"[GitHub] Network/DNS error detected, waiting {delay:.1f}s before retry", file=sys.stderr)
+            elif 'timeout' in error_str:
+                # Timeout errors - moderate delays
+                delay = min(delay, 15)
+                if verbose:
+                    print(f"[GitHub] Timeout detected, waiting {delay:.1f}s before retry", file=sys.stderr)
+            else:
+                if verbose:
+                    print(f"[GitHub] Unknown error, waiting {delay:.1f}s before retry", file=sys.stderr)
+            
+            time.sleep(delay)
 
 
-def rest_list_repos(token: str, org: str, only_public: bool=True, include_archived: bool=False, max_repos: int=None, verbose: bool=False):  # fallback to unauth on 403
+def rest_list_repos(token: str, org: str, only_public: bool=True, include_archived: bool=False, max_repos: int=None, verbose: bool=False, max_retries: int=3):  # fallback to unauth on 403
     """
-    Use REST v3 to list repositories (more reliable than GraphQL for some tokens).
+    Use REST v3 to list repositories (more reliable than GraphQL for some tokens) with retry logic.
     Returns a list of repo names.
     """
     import requests
@@ -94,34 +159,94 @@ def rest_list_repos(token: str, org: str, only_public: bool=True, include_archiv
     type_param = "public" if only_public else "all"
     url = f"https://api.github.com/orgs/{org}/repos?per_page=100&type={type_param}&sort=full_name&direction=asc"
     unauth_fallback_used = False
+    base_delay = 1.0
+    
     while url:
-        r = session.get(url, timeout=60)
-        if verbose:
-            print(f"[REST] GET {url} -> {r.status_code}", file=sys.stderr)
-        if r.status_code == 403:
-            # If we are allowed to list public repos unauthenticated, fall back
-            if only_public and not unauth_fallback_used:
+        # Retry logic for each REST API call
+        for attempt in range(max_retries):
+            try:
+                if verbose and attempt > 0:
+                    print(f"[REST] Retry attempt {attempt + 1} for {url}", file=sys.stderr)
+                
+                r = session.get(url, timeout=60)
+                
                 if verbose:
-                    try:
-                        print(f"[REST] 403 payload: {r.text[:500]}", file=sys.stderr)
-                        print("[REST] Falling back to UNAUTHENTICATED public repo listing", file=sys.stderr)
-                    except Exception:
-                        pass
-                # Create a new session without Authorization
-                session_noauth = requests.Session()
-                session_noauth.headers.update({
-                    "Accept": "application/vnd.github+json",
-                    "X-GitHub-Api-Version": "2022-11-28",
-                    "User-Agent": "temporal-issues-crawler"
-                })
-                # switch URL to type=public to be explicit
-                url = f"https://api.github.com/orgs/{org}/repos?per_page=100&type=public&sort=full_name&direction=asc"
-                session = session_noauth
-                unauth_fallback_used = True
-                continue
-            else:
+                    print(f"[REST] GET {url} -> {r.status_code}", file=sys.stderr)
+                
+                if r.status_code == 403:
+                    # If we are allowed to list public repos unauthenticated, fall back
+                    if only_public and not unauth_fallback_used:
+                        if verbose:
+                            try:
+                                print(f"[REST] 403 payload: {r.text[:500]}", file=sys.stderr)
+                                print("[REST] Falling back to UNAUTHENTICATED public repo listing", file=sys.stderr)
+                            except Exception:
+                                pass
+                        # Create a new session without Authorization
+                        session_noauth = requests.Session()
+                        session_noauth.headers.update({
+                            "Accept": "application/vnd.github+json",
+                            "X-GitHub-Api-Version": "2022-11-28",
+                            "User-Agent": "temporal-issues-crawler"
+                        })
+                        # switch URL to type=public to be explicit
+                        url = f"https://api.github.com/orgs/{org}/repos?per_page=100&type=public&sort=full_name&direction=asc"
+                        session = session_noauth
+                        unauth_fallback_used = True
+                        break  # Break retry loop to try with new session
+                    else:
+                        # Rate limit handling
+                        rate_limit_remaining = r.headers.get('X-RateLimit-Remaining', '0')
+                        if rate_limit_remaining == '0' and attempt < max_retries - 1:
+                            reset_time = r.headers.get('X-RateLimit-Reset')
+                            if reset_time:
+                                reset_timestamp = int(reset_time)
+                                current_time = int(time.time())
+                                wait_time = max(reset_timestamp - current_time + 5, 60)
+                                if verbose:
+                                    print(f"[REST] Rate limit hit, waiting {wait_time}s until reset", file=sys.stderr)
+                                time.sleep(min(wait_time, 300))
+                                continue
+                        r.raise_for_status()
+                
                 r.raise_for_status()
-        r.raise_for_status()
+                
+                if verbose and attempt > 0:
+                    print(f"[REST] Success on attempt {attempt + 1}", file=sys.stderr)
+                
+                break  # Success, break retry loop
+                
+            except requests.exceptions.RequestException as e:
+                delay = base_delay * (2 ** attempt)
+                
+                if verbose:
+                    print(f"[REST] Attempt {attempt + 1} failed: {str(e)[:100]}...", file=sys.stderr)
+                
+                if attempt == max_retries - 1:
+                    if verbose:
+                        print(f"[REST] All {max_retries} attempts failed for {url}", file=sys.stderr)
+                    raise RuntimeError(f"GitHub REST API failed after {max_retries} attempts: {str(e)}")
+                
+                # Handle different types of network errors
+                error_str = str(e).lower()
+                if any(keyword in error_str for keyword in ['dns', 'resolve', 'nodename', 'connection']):
+                    delay = min(delay * 2, 30)
+                    if verbose:
+                        print(f"[REST] Network/DNS error detected, waiting {delay:.1f}s before retry", file=sys.stderr)
+                elif 'timeout' in error_str:
+                    delay = min(delay, 15)
+                    if verbose:
+                        print(f"[REST] Timeout detected, waiting {delay:.1f}s before retry", file=sys.stderr)
+                else:
+                    if verbose:
+                        print(f"[REST] Unknown error, waiting {delay:.1f}s before retry", file=sys.stderr)
+                
+                time.sleep(delay)
+        else:
+            # If we reach here, all retries failed and we didn't break out
+            continue
+        
+        # Parse response
         arr = r.json()
         for repo in arr:
             if repo.get("fork"):
@@ -135,6 +260,7 @@ def rest_list_repos(token: str, org: str, only_public: bool=True, include_archiv
                     break
         if max_repos and len(repos) >= max_repos:
             break
+        
         # pagination via Link header
         next_url = None
         if "link" in r.headers:
@@ -145,6 +271,7 @@ def rest_list_repos(token: str, org: str, only_public: bool=True, include_archiv
                     next_url = parts[0].strip()[1:-1]
                     break
         url = next_url
+    
     return repos
 
 # FIX: use ALIASES so GitHub GraphQL doesn't see argument conflicts on 'repositories'
@@ -404,8 +531,8 @@ Summary (exact 4 lines, each one sentence, each sentence ends with a newline cha
     # This should never be reached due to the logic above, but just in case
     return "AI summary generation failed"
 
-def fetch_all(org: str, token: str, openai_api_key: str=None, include_archived: bool=False, only_public: bool=True, max_repos: int=None, max_issues_per_repo: int=None, deep: bool=True, verbose: bool=False):
-    #repos = rest_list_repos(token, org, only_public=only_public, include_archived=include_archived, max_repos=max_repos, verbose=verbose)
+def fetch_all(org: str, token: str, openai_api_key: str=None, include_archived: bool=False, only_public: bool=True, max_repos: int=None, max_issues_per_repo: int=None, deep: bool=True, verbose: bool=False, github_retries: int=5):
+    #repos = rest_list_repos(token, org, only_public=only_public, include_archived=include_archived, max_repos=max_repos, verbose=verbose, max_retries=github_retries)
     repos = CORE_REPOS
 
     # Initialize OpenAI client if API key is provided
@@ -421,37 +548,324 @@ def fetch_all(org: str, token: str, openai_api_key: str=None, include_archived: 
             print(f"  - repo: {org}/{r}", file=sys.stderr)
 
     rows = []
+    error_counts = {"repos_skipped": 0, "issues_skipped": 0, "comments_failed": 0, "ai_failed": 0}
+    
+    # Track failed requests for later retry
+    failed_requests = {
+        "github_issues": [],      # Failed issue fetches: {"org": org, "repo": repo, "cursor": cursor}
+        "github_comments": [],    # Failed comment fetches: {"org": org, "repo": repo, "issue_number": number, "cursor": cursor, "issue_data": issue}
+        "openai_summaries": []    # Failed AI summaries: {"issue": issue, "comments": comments, "reactions": reactions, "issue_index": index}
+    }
+    
     for i, repo in enumerate(repos, 1):
         if verbose:
             print(f"[scan] ({i}/{len(repos)}) {org}/{repo}", file=sys.stderr)
-        cursor = None
-        fetched = 0
-        while True:
-            data = gql(token, ISSUES_Q, {"owner": org, "name": repo, "cursor": cursor}, verbose=verbose)
-            rate = data["rateLimit"]
-            wait_if_needed(rate, verbose)
-            issues = data["repository"]["issues"]
+        
+        try:
+            cursor = None
+            fetched = 0
+            repo_errors = 0
+            
+            while True:
+                try:
+                    data = gql(token, ISSUES_Q, {"owner": org, "name": repo, "cursor": cursor}, verbose=verbose, max_retries=github_retries)
+                    rate = data["rateLimit"]
+                    wait_if_needed(rate, verbose)
+                    issues = data["repository"]["issues"]
+                    if verbose:
+                        print(f"    [issues] totalCount={issues.get('totalCount')} for {org}/{repo}", file=sys.stderr)
+                    
+                    nodes = issues["nodes"] or []
+                    for issue in nodes:
+                        try:
+                            number = issue.get("number")
+                            if not number:
+                                if verbose:
+                                    print(f"[warning] Issue missing number in {org}/{repo} - skipping", file=sys.stderr)
+                                error_counts["issues_skipped"] += 1
+                                continue
+                            
+                            comment_reacts_total = 0
+                            all_comments = []  # Store comment data for AI summary
+                            
+                            if deep:
+                                c_cursor = None
+                                while True:
+                                    try:
+                                        cdata = gql(token, COMMENTS_Q, {"owner": org, "name": repo, "number": number, "cursor": c_cursor}, verbose=verbose, max_retries=github_retries)
+                                        crate = cdata["rateLimit"]
+                                        wait_if_needed(crate, verbose)
+                                        comments = ((cdata or {}).get("repository") or {}).get("issue", {}).get("comments")
+                                        if not comments:
+                                            break
+                                        for c in comments["nodes"] or []:
+                                            # Store comment data for AI summary
+                                            all_comments.append(c)
+                                            
+                                            comment_reacts_total += (
+                                                (c.get("reactions") or {}).get("totalCount", 0) +
+                                                (c.get("r_thumbsDown") or {}).get("totalCount", 0) +
+                                                (c.get("r_rocket") or {}).get("totalCount", 0) +
+                                                (c.get("r_hooray") or {}).get("totalCount", 0) +
+                                                (c.get("r_eyes") or {}).get("totalCount", 0) +
+                                                (c.get("r_heart") or {}).get("totalCount", 0) +
+                                                (c.get("r_laugh") or {}).get("totalCount", 0) +
+                                                (c.get("r_confused") or {}).get("totalCount", 0)
+                                            )
+                                        if not comments["pageInfo"]["hasNextPage"]:
+                                            break
+                                        c_cursor = comments["pageInfo"]["endCursor"]
+                                    except Exception as e:
+                                        if verbose:
+                                            print(f"[error] Failed to fetch comments for issue {number}: {e}", file=sys.stderr)
+                                        
+                                        # Store failed comment request for later retry
+                                        failed_requests["github_comments"].append({
+                                            "org": org,
+                                            "repo": repo,
+                                            "issue_number": number,
+                                            "cursor": c_cursor,
+                                            "issue_data": issue,
+                                            "comments_so_far": all_comments.copy(),
+                                            "reacts_so_far": comment_reacts_total
+                                        })
+                                        
+                                        error_counts["comments_failed"] += 1
+                                        break  # Continue without comments for this issue
+
+                            score, total_discussion, reactions_breakdown, caps_hits = score_issue(repo, issue, comment_reacts_total)
+                            labels = [l.get("name", "") for l in (issue.get("labels", {}) or {}).get("nodes", [])]
+                            
+                            # Generate AI summary if OpenAI client is available
+                            ai_summary = ""
+                            if openai_client:
+                                try:
+                                    ai_summary = generate_ai_summary(openai_client, issue, all_comments, reactions_breakdown, verbose)
+                                except Exception as e:
+                                    if verbose:
+                                        print(f"[error] AI summary failed for issue {number}: {e}", file=sys.stderr)
+                                    
+                                    # Store failed AI request for later retry
+                                    failed_requests["openai_summaries"].append({
+                                        "issue": issue,
+                                        "comments": all_comments.copy(),
+                                        "reactions": reactions_breakdown,
+                                        "issue_index": len(rows),  # Will be the index of this issue in rows
+                                        "repo": repo,
+                                        "issue_number": number
+                                    })
+                                    
+                                    ai_summary = "AI summary generation failed"
+                                    error_counts["ai_failed"] += 1
+
+                            rows.append({
+                                "repo": repo,
+                                "issue_number": number,
+                                "issue_name": normalize(issue.get("title", "")),
+                                "issue_url": issue.get("url", ""),
+                                "ai_summary": ai_summary,
+                                "author": (issue.get("author") or {}).get("login", ""),
+                                "created_at": issue.get("createdAt", ""),
+                                "updated_at": issue.get("updatedAt", ""),
+                                "labels": ";".join(labels),
+                                "comments_count": issue.get("comments", {}).get("totalCount", 0),
+                                "reactions_THUMBS_UP": reactions_breakdown.get("THUMBS_UP", 0),
+                                "reactions_THUMBS_DOWN": reactions_breakdown.get("THUMBS_DOWN", 0),
+                                "reactions_ROCKET": reactions_breakdown.get("ROCKET", 0),
+                                "reactions_HOORAY": reactions_breakdown.get("HOORAY", 0),
+                                "reactions_EYES": reactions_breakdown.get("EYES", 0),
+                                "reactions_HEART": reactions_breakdown.get("HEART", 0),
+                                "reactions_LAUGH": reactions_breakdown.get("LAUGH", 0),
+                                "reactions_CONFUSED": reactions_breakdown.get("CONFUSED", 0),
+                                "comment_reacts_total": comment_reacts_total,
+                                "num_comments_plus_reactions": total_discussion,
+                                "capability_hits": ";".join(caps_hits),
+                                "importance_score": round(score, 3),
+                            })
+
+                            fetched += 1
+                            if max_issues_per_repo and fetched >= max_issues_per_repo:
+                                break
+                        except Exception as e:
+                            if verbose:
+                                print(f"[error] Failed to process issue {issue.get('number', 'unknown')} in {org}/{repo}: {e}", file=sys.stderr)
+                            error_counts["issues_skipped"] += 1
+                            continue  # Skip this issue and continue with next
+                    
+                    if max_issues_per_repo and fetched >= max_issues_per_repo:
+                        break
+                    if not issues["pageInfo"]["hasNextPage"]:
+                        break
+                    cursor = issues["pageInfo"]["endCursor"]
+                    repo_errors = 0  # Reset error count on successful page fetch
+                except Exception as e:
+                    if verbose:
+                        print(f"[error] Failed to fetch issues page for {org}/{repo}: {e}", file=sys.stderr)
+                    
+                    # Store failed request for later retry
+                    failed_requests["github_issues"].append({
+                        "org": org,
+                        "repo": repo,
+                        "cursor": cursor,
+                        "max_issues_per_repo": max_issues_per_repo,
+                        "deep": deep,
+                        "fetched_so_far": fetched
+                    })
+                    
+                    repo_errors += 1
+                    if repo_errors >= 3:  # Skip repo after 3 consecutive errors
+                        if verbose:
+                            print(f"[error] Too many consecutive errors for {org}/{repo} - will retry failed pages later", file=sys.stderr)
+                        error_counts["repos_skipped"] += 1
+                        break
+                    continue  # Try next page
+        except Exception as e:
             if verbose:
-                print(f"    [issues] totalCount={issues.get('totalCount')} for {org}/{repo}", file=sys.stderr)
-            nodes = issues["nodes"] or []
-            for issue in nodes:
-                number = issue["number"]
-                comment_reacts_total = 0
-                all_comments = []  # Store comment data for AI summary
+                print(f"[error] Failed to process repository {org}/{repo}: {e}", file=sys.stderr)
+            error_counts["repos_skipped"] += 1
+            continue  # Skip this entire repository and continue with next
+
+    # Retry failed requests
+    retry_success_counts = {"github_issues": 0, "github_comments": 0, "openai_summaries": 0}
+    
+    if any(len(failed_requests[key]) > 0 for key in failed_requests):
+        if verbose:
+            print(f"[retry] Starting retry phase for failed requests...", file=sys.stderr)
+            print(f"[retry] Will retry: {len(failed_requests['github_issues'])} GitHub issue pages, {len(failed_requests['github_comments'])} comment fetches, {len(failed_requests['openai_summaries'])} AI summaries", file=sys.stderr)
+        
+        # Retry failed GitHub issue requests
+        for retry_attempt in range(5):
+            if not failed_requests["github_issues"]:
+                break
+            
+            if verbose:
+                print(f"[retry] GitHub issues retry attempt {retry_attempt + 1}/5 ({len(failed_requests['github_issues'])} remaining)", file=sys.stderr)
+            
+            remaining_failures = []
+            for req in failed_requests["github_issues"]:
+                try:
+                    data = gql(token, ISSUES_Q, {"owner": req["org"], "name": req["repo"], "cursor": req["cursor"]}, verbose=verbose, max_retries=github_retries)
+                    rate = data["rateLimit"]
+                    wait_if_needed(rate, verbose)
+                    issues = data["repository"]["issues"]
+                    
+                    # Process the successfully fetched issues
+                    nodes = issues["nodes"] or []
+                    for issue in nodes:
+                        try:
+                            number = issue.get("number")
+                            if not number:
+                                continue
+                            
+                            comment_reacts_total = 0
+                            all_comments = []
+                            
+                            if req["deep"]:
+                                c_cursor = None
+                                while True:
+                                    try:
+                                        cdata = gql(token, COMMENTS_Q, {"owner": req["org"], "name": req["repo"], "number": number, "cursor": c_cursor}, verbose=verbose, max_retries=github_retries)
+                                        crate = cdata["rateLimit"]
+                                        wait_if_needed(crate, verbose)
+                                        comments = ((cdata or {}).get("repository") or {}).get("issue", {}).get("comments")
+                                        if not comments:
+                                            break
+                                        for c in comments["nodes"] or []:
+                                            all_comments.append(c)
+                                            comment_reacts_total += (
+                                                (c.get("reactions") or {}).get("totalCount", 0) +
+                                                (c.get("r_thumbsDown") or {}).get("totalCount", 0) +
+                                                (c.get("r_rocket") or {}).get("totalCount", 0) +
+                                                (c.get("r_hooray") or {}).get("totalCount", 0) +
+                                                (c.get("r_eyes") or {}).get("totalCount", 0) +
+                                                (c.get("r_heart") or {}).get("totalCount", 0) +
+                                                (c.get("r_laugh") or {}).get("totalCount", 0) +
+                                                (c.get("r_confused") or {}).get("totalCount", 0)
+                                            )
+                                        if not comments["pageInfo"]["hasNextPage"]:
+                                            break
+                                        c_cursor = comments["pageInfo"]["endCursor"]
+                                    except:
+                                        break
+                            
+                            score, total_discussion, reactions_breakdown, caps_hits = score_issue(req["repo"], issue, comment_reacts_total)
+                            labels = [l.get("name", "") for l in (issue.get("labels", {}) or {}).get("nodes", [])]
+                            
+                            ai_summary = ""
+                            if openai_client:
+                                try:
+                                    ai_summary = generate_ai_summary(openai_client, issue, all_comments, reactions_breakdown, verbose)
+                                except:
+                                    ai_summary = "AI summary generation failed"
+                            
+                            rows.append({
+                                "repo": req["repo"],
+                                "issue_number": number,
+                                "issue_name": normalize(issue.get("title", "")),
+                                "issue_url": issue.get("url", ""),
+                                "ai_summary": ai_summary,
+                                "author": (issue.get("author") or {}).get("login", ""),
+                                "created_at": issue.get("createdAt", ""),
+                                "updated_at": issue.get("updatedAt", ""),
+                                "labels": ";".join(labels),
+                                "comments_count": issue.get("comments", {}).get("totalCount", 0),
+                                "reactions_THUMBS_UP": reactions_breakdown.get("THUMBS_UP", 0),
+                                "reactions_THUMBS_DOWN": reactions_breakdown.get("THUMBS_DOWN", 0),
+                                "reactions_ROCKET": reactions_breakdown.get("ROCKET", 0),
+                                "reactions_HOORAY": reactions_breakdown.get("HOORAY", 0),
+                                "reactions_EYES": reactions_breakdown.get("EYES", 0),
+                                "reactions_HEART": reactions_breakdown.get("HEART", 0),
+                                "reactions_LAUGH": reactions_breakdown.get("LAUGH", 0),
+                                "reactions_CONFUSED": reactions_breakdown.get("CONFUSED", 0),
+                                "comment_reacts_total": comment_reacts_total,
+                                "num_comments_plus_reactions": total_discussion,
+                                "capability_hits": ";".join(caps_hits),
+                                "importance_score": round(score, 3),
+                            })
+                            retry_success_counts["github_issues"] += 1
+                        except:
+                            continue
+                except:
+                    remaining_failures.append(req)
+            
+            failed_requests["github_issues"] = remaining_failures
+            if not remaining_failures:
+                break
+        
+        # Retry failed comment requests
+        for retry_attempt in range(5):
+            if not failed_requests["github_comments"]:
+                break
                 
-                if deep:
-                    c_cursor = None
+            if verbose:
+                print(f"[retry] Comments retry attempt {retry_attempt + 1}/5 ({len(failed_requests['github_comments'])} remaining)", file=sys.stderr)
+            
+            remaining_failures = []
+            for req in failed_requests["github_comments"]:
+                try:
+                    # Find the corresponding issue in rows to update it
+                    issue_row = None
+                    for row in rows:
+                        if row["repo"] == req["repo"] and row["issue_number"] == req["issue_number"]:
+                            issue_row = row
+                            break
+                    
+                    if not issue_row:
+                        continue
+                    
+                    all_comments = req["comments_so_far"].copy()
+                    comment_reacts_total = req["reacts_so_far"]
+                    c_cursor = req["cursor"]
+                    
                     while True:
-                        cdata = gql(token, COMMENTS_Q, {"owner": org, "name": repo, "number": number, "cursor": c_cursor}, verbose=verbose)
+                        cdata = gql(token, COMMENTS_Q, {"owner": req["org"], "name": req["repo"], "number": req["issue_number"], "cursor": c_cursor}, verbose=verbose, max_retries=github_retries)
                         crate = cdata["rateLimit"]
                         wait_if_needed(crate, verbose)
                         comments = ((cdata or {}).get("repository") or {}).get("issue", {}).get("comments")
                         if not comments:
                             break
                         for c in comments["nodes"] or []:
-                            # Store comment data for AI summary
                             all_comments.append(c)
-                            
                             comment_reacts_total += (
                                 (c.get("reactions") or {}).get("totalCount", 0) +
                                 (c.get("r_thumbsDown") or {}).get("totalCount", 0) +
@@ -465,48 +879,74 @@ def fetch_all(org: str, token: str, openai_api_key: str=None, include_archived: 
                         if not comments["pageInfo"]["hasNextPage"]:
                             break
                         c_cursor = comments["pageInfo"]["endCursor"]
-
-                score, total_discussion, reactions_breakdown, caps_hits = score_issue(repo, issue, comment_reacts_total)
-                labels = [l["name"] for l in (issue.get("labels", {}) or {}).get("nodes", [])]
+                    
+                    # Update the issue with new comment data
+                    score, total_discussion, reactions_breakdown, caps_hits = score_issue(req["repo"], req["issue_data"], comment_reacts_total)
+                    issue_row["comment_reacts_total"] = comment_reacts_total
+                    issue_row["num_comments_plus_reactions"] = total_discussion
+                    issue_row["importance_score"] = round(score, 3)
+                    
+                    # Update AI summary if possible
+                    if openai_client and issue_row["ai_summary"] == "AI summary generation failed":
+                        try:
+                            ai_summary = generate_ai_summary(openai_client, req["issue_data"], all_comments, reactions_breakdown, verbose)
+                            issue_row["ai_summary"] = ai_summary
+                        except:
+                            pass
+                    
+                    retry_success_counts["github_comments"] += 1
+                except:
+                    remaining_failures.append(req)
+            
+            failed_requests["github_comments"] = remaining_failures
+            if not remaining_failures:
+                break
+        
+        # Retry failed OpenAI requests
+        for retry_attempt in range(5):
+            if not failed_requests["openai_summaries"] or not openai_client:
+                break
                 
-                # Generate AI summary if OpenAI client is available
-                ai_summary = ""
-                if openai_client:
-                    ai_summary = generate_ai_summary(openai_client, issue, all_comments, reactions_breakdown, verbose)
-
-                rows.append({
-                    "repo": repo,
-                    "issue_number": number,
-                    "issue_name": normalize(issue.get("title")),
-                    "issue_url": issue.get("url"),
-                    "ai_summary": ai_summary,
-                    "author": (issue.get("author") or {}).get("login"),
-                    "created_at": issue.get("createdAt"),
-                    "updated_at": issue.get("updatedAt"),
-                    "labels": ";".join(labels),
-                    "comments_count": issue.get("comments", {}).get("totalCount", 0),
-                    "reactions_THUMBS_UP": reactions_breakdown["THUMBS_UP"],
-                    "reactions_THUMBS_DOWN": reactions_breakdown["THUMBS_DOWN"],
-                    "reactions_ROCKET": reactions_breakdown["ROCKET"],
-                    "reactions_HOORAY": reactions_breakdown["HOORAY"],
-                    "reactions_EYES": reactions_breakdown["EYES"],
-                    "reactions_HEART": reactions_breakdown["HEART"],
-                    "reactions_LAUGH": reactions_breakdown["LAUGH"],
-                    "reactions_CONFUSED": reactions_breakdown["CONFUSED"],
-                    "comment_reacts_total": comment_reacts_total,
-                    "num_comments_plus_reactions": total_discussion,
-                    "capability_hits": ";".join(caps_hits),
-                    "importance_score": round(score, 3),
-                })
-
-                fetched += 1
-                if max_issues_per_repo and fetched >= max_issues_per_repo:
-                    break
-            if max_issues_per_repo and fetched >= max_issues_per_repo:
+            if verbose:
+                print(f"[retry] AI summaries retry attempt {retry_attempt + 1}/5 ({len(failed_requests['openai_summaries'])} remaining)", file=sys.stderr)
+            
+            remaining_failures = []
+            for req in failed_requests["openai_summaries"]:
+                try:
+                    # Find the corresponding issue in rows to update it
+                    issue_row = None
+                    for row in rows:
+                        if row["repo"] == req["repo"] and row["issue_number"] == req["issue_number"]:
+                            issue_row = row
+                            break
+                    
+                    if not issue_row:
+                        continue
+                    
+                    ai_summary = generate_ai_summary(openai_client, req["issue"], req["comments"], req["reactions"], verbose)
+                    issue_row["ai_summary"] = ai_summary
+                    retry_success_counts["openai_summaries"] += 1
+                except:
+                    remaining_failures.append(req)
+            
+            failed_requests["openai_summaries"] = remaining_failures
+            if not remaining_failures:
                 break
-            if not issues["pageInfo"]["hasNextPage"]:
-                break
-            cursor = issues["pageInfo"]["endCursor"]
+
+    # Report summary
+    if verbose:
+        print(f"[summary] Successfully processed {len(rows)} issues", file=sys.stderr)
+        if any(retry_success_counts.values()):
+            print(f"[summary] Retry successes: {retry_success_counts['github_issues']} GitHub issues, {retry_success_counts['github_comments']} comment fetches, {retry_success_counts['openai_summaries']} AI summaries", file=sys.stderr)
+        
+        remaining_failures = sum(len(failed_requests[key]) for key in failed_requests)
+        if remaining_failures > 0:
+            print(f"[summary] Remaining failures after retries: {len(failed_requests['github_issues'])} GitHub issues, {len(failed_requests['github_comments'])} comment fetches, {len(failed_requests['openai_summaries'])} AI summaries", file=sys.stderr)
+        
+        if any(error_counts.values()):
+            print(f"[summary] Original errors: {error_counts['repos_skipped']} repos skipped, {error_counts['issues_skipped']} issues skipped, {error_counts['comments_failed']} comment fetches failed, {error_counts['ai_failed']} AI summaries failed", file=sys.stderr)
+        else:
+            print("[summary] No errors encountered during initial processing", file=sys.stderr)
 
     rows.sort(key=lambda r: (-r["importance_score"], -r["num_comments_plus_reactions"], r["repo"], r["issue_number"])) 
     for idx, r in enumerate(rows, 1):
@@ -526,6 +966,8 @@ def main():
     ap.add_argument("--dry-run", action="store_true", default=False)
     ap.add_argument("--enable-ai-summary", action="store_true", default=False, 
                     help="Enable AI summarization (requires OPENAI_API_KEY environment variable)")
+    ap.add_argument("--github-retries", type=int, default=5,
+                    help="Maximum retry attempts for GitHub API calls (default: 5)")
     args = ap.parse_args()
 
     token = os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
@@ -540,22 +982,33 @@ def main():
             print("ERROR: Set OPENAI_API_KEY environment variable when using --enable-ai-summary.", file=sys.stderr)
             sys.exit(1)
 
-    rows = fetch_all(
-        org=args.org,
-        token=token,
-        openai_api_key=openai_api_key,
-        include_archived=args.include_archived,
-        only_public=args.only_public,
-        max_repos=args.max_repos,
-        max_issues_per_repo=args.max_issues_per_repo,
-        deep=args.deep,
-        verbose=args.verbose,
-    )
+    # Execute data collection with error handling
+    rows = []
+    try:
+        rows = fetch_all(
+            org=args.org,
+            token=token,
+            openai_api_key=openai_api_key,
+            include_archived=args.include_archived,
+            only_public=args.only_public,
+            max_repos=args.max_repos,
+            max_issues_per_repo=args.max_issues_per_repo,
+            deep=args.deep,
+            verbose=args.verbose,
+            github_retries=args.github_retries,
+        )
+    except Exception as e:
+        print(f"CRITICAL ERROR during data collection: {e}", file=sys.stderr)
+        print("Continuing with any partial data that may have been collected...", file=sys.stderr)
+        if args.verbose:
+            import traceback
+            traceback.print_exc()
 
     if args.dry_run:
         print(json.dumps({"issues_found": len(rows)}, indent=2))
-        return
+        return 0
 
+    # Always attempt to write CSV files, even with partial or empty data
     fieldnames = [
         "overall_ranking","repo","issue_number","issue_name","issue_url","ai_summary","author",
         "created_at","updated_at","labels","comments_count",
@@ -563,22 +1016,63 @@ def main():
         "reactions_EYES","reactions_HEART","reactions_LAUGH","reactions_CONFUSED",
         "comment_reacts_total","num_comments_plus_reactions","capability_hits","importance_score",
     ]
-    with open(args.out, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=fieldnames)
-        w.writeheader()
-        for r in rows:
-            w.writerow({k: r.get(k, "") for k in fieldnames})
+    
+    # Write main CSV file with error handling
+    main_csv_success = False
+    try:
+        with open(args.out, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=fieldnames)
+            w.writeheader()
+            for r in rows:
+                try:
+                    w.writerow({k: r.get(k, "") for k in fieldnames})
+                except Exception as e:
+                    if args.verbose:
+                        print(f"[warning] Failed to write row for issue {r.get('issue_number', 'unknown')}: {e}", file=sys.stderr)
+                    continue
+        print(f"Wrote {len(rows)} rows to {args.out}")
+        main_csv_success = True
+    except Exception as e:
+        print(f"ERROR: Failed to write main CSV file {args.out}: {e}", file=sys.stderr)
 
-    top100 = rows[:100]
-    top_path = args.out.replace(".csv", "_top100.csv")
-    with open(top_path, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=fieldnames)
-        w.writeheader()
-        for r in top100:
-            w.writerow({k: r.get(k, "") for k in fieldnames})
+    # Write top-100 CSV file with error handling
+    top100_csv_success = False
+    try:
+        top100 = rows[:100]
+        top_path = args.out.replace(".csv", "_top100.csv")
+        with open(top_path, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=fieldnames)
+            w.writeheader()
+            for r in top100:
+                try:
+                    w.writerow({k: r.get(k, "") for k in fieldnames})
+                except Exception as e:
+                    if args.verbose:
+                        print(f"[warning] Failed to write top-100 row for issue {r.get('issue_number', 'unknown')}: {e}", file=sys.stderr)
+                    continue
+        print(f"Wrote top-100 subset to {top_path}")
+        top100_csv_success = True
+    except Exception as e:
+        print(f"ERROR: Failed to write top-100 CSV file: {e}", file=sys.stderr)
 
-    print(f"Wrote {len(rows)} rows to {args.out}")
-    print(f"Wrote top-100 subset to {top_path}")
+    # Final status report
+    if len(rows) == 0:
+        print("WARNING: No data was successfully collected. Check your GitHub token and network connection.", file=sys.stderr)
+        return 1
+    elif not main_csv_success and not top100_csv_success:
+        print("ERROR: Failed to write any CSV files. Check file permissions and disk space.", file=sys.stderr)
+        return 1
+    else:
+        print(f"SUCCESS: Completed processing with {len(rows)} issues collected and CSV files written.")
+        return 0
 
 if __name__ == "__main__":
-    main()
+    try:
+        exit_code = main()
+        sys.exit(exit_code if exit_code is not None else 0)
+    except KeyboardInterrupt:
+        print("\nScript interrupted by user", file=sys.stderr)
+        sys.exit(130)
+    except Exception as e:
+        print(f"FATAL ERROR: {e}", file=sys.stderr)
+        sys.exit(1)
