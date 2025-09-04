@@ -85,9 +85,23 @@ def build_enhanced_issue_content(headers: List[str], row_data: List[str]) -> str
     Build enhanced issue content with reaction stats and scores.
     Returns a multi-line string with issue title, reaction rollup, and scores.
     """
-    # Get the base issue text (line 1)
-    issue_idx = headers.index("issue") if "issue" in headers else None
-    issue_text = row_data[issue_idx] if issue_idx is not None and issue_idx < len(row_data) else ""
+    # Get the base issue text (line 1) - try both "issue" and separate fields
+    issue_text = ""
+    if "issue" in headers:
+        issue_idx = headers.index("issue")
+        issue_text = row_data[issue_idx] if issue_idx < len(row_data) else ""
+    else:
+        # Build from separate fields for individual repo CSVs
+        try:
+            issue_number_idx = headers.index("issue_number") if "issue_number" in headers else None
+            issue_name_idx = headers.index("issue_name") if "issue_name" in headers else None
+            
+            if issue_number_idx is not None and issue_name_idx is not None:
+                issue_number = row_data[issue_number_idx] if issue_number_idx < len(row_data) else ""
+                issue_name = row_data[issue_name_idx] if issue_name_idx < len(row_data) else ""
+                issue_text = f"#{issue_number} {issue_name}"
+        except (ValueError, IndexError):
+            issue_text = "Issue information unavailable"
     
     # Build reaction rollup stats (line 2)
     reaction_parts = []
@@ -130,10 +144,20 @@ def build_enhanced_issue_content(headers: List[str], row_data: List[str]) -> str
     
     scores_line = f"Total interactions: {total_interactions}  Overall importance: {importance_score}"
     
-    # Combine all three lines
+    # Combine all three lines (we'll apply bold formatting to the cell instead of using rich text)
     enhanced_content = f"{issue_text}\n{reaction_line}\n{scores_line}"
     
     return enhanced_content
+
+
+def should_enhance_issue_column(headers: List[str]) -> bool:
+    """
+    Determine if this sheet should have enhanced issue column treatment.
+    Returns True if it has issue-related columns that can be enhanced.
+    """
+    # Check if it already has combined "issue" column or has separate issue fields
+    return ("issue" in headers or 
+            ("issue_number" in headers and "issue_name" in headers))
 
 
 def read_csv_file(file_path: str, verbose: bool = False) -> tuple[List[str], List[List[str]]]:
@@ -177,23 +201,54 @@ def create_worksheet(workbook: Workbook, sheet_name: str, headers: List[str], ro
         # Create worksheet
         ws = workbook.create_sheet(title=sheet_name)
         
-        # Find issue_url column index in original data for hyperlink creation
+        # Determine if this sheet should have enhanced issue column treatment
+        enhance_issues = should_enhance_issue_column(headers)
+        
+        # Find issue-related column indices in original data
         original_issue_url_col_idx = None
         original_issue_col_idx = None
+        original_issue_number_col_idx = None
+        original_issue_name_col_idx = None
+        
         try:
             if "issue" in headers:
                 original_issue_col_idx = headers.index("issue")
             if "issue_url" in headers:
                 original_issue_url_col_idx = headers.index("issue_url")
+            if "issue_number" in headers:
+                original_issue_number_col_idx = headers.index("issue_number")
+            if "issue_name" in headers:
+                original_issue_name_col_idx = headers.index("issue_name")
         except ValueError:
             pass
         
-        # Filter out issue_url column from headers and adjust indices
-        filtered_headers = [h for h in headers if h != "issue_url"]
+        # Filter headers and create new structure for enhanced issue column
+        if enhance_issues:
+            # Remove issue_url and optionally separate issue fields
+            filtered_headers = []
+            for h in headers:
+                if h == "issue_url":
+                    continue
+                elif h in ["issue_number", "issue_name"] and original_issue_col_idx is None:
+                    # Skip separate issue fields if we don't already have combined "issue" column
+                    continue
+                else:
+                    filtered_headers.append(h)
+            
+            # Add "issue" column if it wasn't already there
+            if "issue" not in filtered_headers:
+                # Insert "issue" column after "repo" or at the beginning
+                insert_pos = 1 if "repo" in filtered_headers else 0
+                filtered_headers.insert(insert_pos, "issue")
+        else:
+            # Just remove issue_url column
+            filtered_headers = [h for h in headers if h != "issue_url"]
+        
+        # Find filtered column indices
         filtered_issue_col_idx = None
         filtered_ai_summary_col_idx = None
-        if original_issue_col_idx is not None:
-            filtered_issue_col_idx = filtered_headers.index("issue") + 1 if "issue" in filtered_headers else None
+        if "issue" in filtered_headers:
+            filtered_issue_col_idx = filtered_headers.index("issue") + 1
         if "ai_summary" in filtered_headers:
             filtered_ai_summary_col_idx = filtered_headers.index("ai_summary") + 1
         
@@ -204,18 +259,34 @@ def create_worksheet(workbook: Workbook, sheet_name: str, headers: List[str], ro
             cell.fill = PatternFill(start_color="E6E6FA", end_color="E6E6FA", fill_type="solid")
             cell.alignment = Alignment(vertical='top')
         
-        # Add data rows (filter out issue_url column)
+        # Add data rows with enhanced issue column treatment
         for row_idx, row_data in enumerate(rows, 2):
-            # Filter out issue_url column from row data
-            filtered_row_data = []
-            for col_idx, cell_value in enumerate(row_data):
-                if col_idx < len(headers) and headers[col_idx] != "issue_url":
-                    filtered_row_data.append(cell_value)
+            # Filter and reorganize row data based on header structure
+            if enhance_issues:
+                # Build filtered row data with enhanced issue column
+                filtered_row_data = []
+                for header in filtered_headers:
+                    if header == "issue":
+                        # This will be handled specially below
+                        filtered_row_data.append("")
+                    elif header in headers:
+                        # Copy existing value
+                        original_idx = headers.index(header)
+                        value = row_data[original_idx] if original_idx < len(row_data) else ""
+                        filtered_row_data.append(value)
+                    else:
+                        filtered_row_data.append("")
+            else:
+                # Simple filtering (just remove issue_url)
+                filtered_row_data = []
+                for col_idx, cell_value in enumerate(row_data):
+                    if col_idx < len(headers) and headers[col_idx] != "issue_url":
+                        filtered_row_data.append(cell_value)
             
             # Add filtered row data to worksheet
             for col_idx, cell_value in enumerate(filtered_row_data, 1):
                 # Check if this is the issue column and enhance its content
-                if col_idx == filtered_issue_col_idx:
+                if col_idx == filtered_issue_col_idx and enhance_issues:
                     # Build enhanced issue content with reactions and scores
                     enhanced_content = build_enhanced_issue_content(headers, row_data)
                     cell = ws.cell(row=row_idx, column=col_idx, value=enhanced_content)
@@ -256,17 +327,32 @@ def create_worksheet(workbook: Workbook, sheet_name: str, headers: List[str], ro
             if col <= len(filtered_headers):
                 max_length = max(max_length, len(str(filtered_headers[col-1])))
             
-            # Check a sample of filtered data rows for performance
+            # Check a sample of data for width calculation
             sample_rows = min(100, len(rows))
             for row in rows[:sample_rows]:
-                # Create filtered row for width calculation
-                filtered_row = []
-                for idx, cell_value in enumerate(row):
-                    if idx < len(headers) and headers[idx] != "issue_url":
-                        filtered_row.append(cell_value)
-                
-                if col-1 < len(filtered_row) and filtered_row[col-1]:
-                    max_length = max(max_length, len(str(filtered_row[col-1])))
+                # For enhanced issue column, use a reasonable estimate
+                if col == filtered_issue_col_idx and enhance_issues:
+                    max_length = max(max_length, 60)  # Estimate for enhanced content
+                else:
+                    # Create filtered row for width calculation
+                    filtered_row = []
+                    if enhance_issues:
+                        for header in filtered_headers:
+                            if header == "issue":
+                                filtered_row.append("")  # Skip issue column for this calculation
+                            elif header in headers:
+                                original_idx = headers.index(header)
+                                value = row[original_idx] if original_idx < len(row) else ""
+                                filtered_row.append(value)
+                            else:
+                                filtered_row.append("")
+                    else:
+                        for idx, cell_value in enumerate(row):
+                            if idx < len(headers) and headers[idx] != "issue_url":
+                                filtered_row.append(cell_value)
+                    
+                    if col-1 < len(filtered_row) and filtered_row[col-1]:
+                        max_length = max(max_length, len(str(filtered_row[col-1])))
             
             # Set column width with reasonable limits (extra width for special columns)
             if col == filtered_issue_col_idx:
