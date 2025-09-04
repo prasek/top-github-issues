@@ -202,6 +202,7 @@ def create_worksheet(workbook: Workbook, sheet_name: str, headers: List[str], ro
             cell = ws.cell(row=1, column=col, value=header)
             cell.font = Font(bold=True)
             cell.fill = PatternFill(start_color="E6E6FA", end_color="E6E6FA", fill_type="solid")
+            cell.alignment = Alignment(vertical='top')
         
         # Add data rows (filter out issue_url column)
         for row_idx, row_data in enumerate(rows, 2):
@@ -241,10 +242,10 @@ def create_worksheet(workbook: Workbook, sheet_name: str, headers: List[str], ro
                         cell.alignment = Alignment(wrap_text=True, vertical='top')
                     else:
                         cell = ws.cell(row=row_idx, column=col_idx, value=cell_value)
+                        # Ensure all cells are top-aligned
+                        cell.alignment = Alignment(vertical='top')
             
-            # Set row height for rows with multi-line content (issue or ai_summary columns)
-            if filtered_issue_col_idx or filtered_ai_summary_col_idx:
-                ws.row_dimensions[row_idx].height = 60  # Adjust height for multi-line text
+            # Let Excel auto-fit row height to content - no fixed height needed
         
         # Auto-adjust column widths (with reasonable limits) using filtered headers
         for col in range(1, len(filtered_headers) + 1):
