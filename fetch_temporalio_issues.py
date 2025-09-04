@@ -467,6 +467,8 @@ Content rules (must be followed):
 
 Output should be product-oriented, information-dense, easy to scan across many issues, and formatted with exactly four sentences in the specified order, separated by newlines.
 
+As a final step, remove an extra blank lines within the output content.
+
 {content}
 
 Summary (exact 4 lines, each one sentence, each sentence ends with a newline character):"""
