@@ -3,7 +3,7 @@
 Fetch and rank ALL open GitHub issues across *every* repository in an organization,
 including comment counts and emoji reaction counts, then export a ranked CSV.
 """
-import os, sys, time, math, json, argparse, csv, re
+import os, sys, time, math, json, argparse, csv, re, logging
 
 def dbg(enabled, *args):
     if enabled:
@@ -27,11 +27,11 @@ REACTION_WEIGHTS = {
 }
 
 CORE_REPOS = {
-    "temporal"
+    "features", "temporal", "sdk-go", "sdk-java", "sdk-typescript", "sdk-python", "sdk-dotnet", "sdk-ruby", "sdk-core", "cli", "api", "cloud-api", "ui", "cloud-ui", "tctl", "temporalite"
 }
 
 # CORE_REPOS = {
-#    "features", "temporal", "sdk-go", "sdk-java", "sdk-typescript", "sdk-python", "sdk-dotnet", "sdk-ruby", "sdk-core", "cli", "api", "cloud-api", "ui", "cloud-ui", "tctl", "temporalite"
+#    "temporal"
 # }
 
 CAPABILITY_PATTERNS = {
@@ -546,7 +546,10 @@ def fetch_repo_issues(org: str, repo: str, token: str, openai_api_key: str=None,
             print(f"[info] OpenAI client initialized for AI summarization", file=sys.stderr)
 
     if verbose:
-        print(f"[scan] Stage 1: Fetching and ranking issues for {org}/{repo}", file=sys.stderr)
+        if max_issues_per_repo:
+            print(f"[scan] Stage 1: Fetching up to {max_issues_per_repo} issues for {org}/{repo}", file=sys.stderr)
+        else:
+            print(f"[scan] Stage 1: Fetching all open issues for {org}/{repo}", file=sys.stderr)
 
     rows = []
     error_counts = {"issues_skipped": 0, "comments_failed": 0, "ai_failed": 0}
@@ -557,17 +560,18 @@ def fetch_repo_issues(org: str, repo: str, token: str, openai_api_key: str=None,
         "github_comments": [],    # Failed comment fetches: {"org": org, "repo": repo, "issue_number": number, "cursor": cursor, "issue_data": issue}
     }
     
+    # Track stage-specific statistics
+    stage_stats = {
+        "stage1_issues_fetched": 0,
+        "stage2_ai_summaries_generated": 0
+    }
+    
     try:
         cursor = None
         fetched = 0
         repo_errors = 0
 
         while True:
-            if max_issues_per_repo and fetched >= max_issues_per_repo:
-                if verbose:
-                    print(f"[limit] Reached max issues limit ({max_issues_per_repo}) for {org}/{repo}", file=sys.stderr)
-                break
-
             try:
                 data = gql(token, ISSUES_Q, {"owner": org, "name": repo, "cursor": cursor}, verbose=verbose, max_retries=github_retries)
                 if not data:
@@ -681,12 +685,30 @@ def fetch_repo_issues(org: str, repo: str, token: str, openai_api_key: str=None,
                             "_reactions_data": reactions_breakdown,
                         })
                         fetched += 1
+                        stage_stats["stage1_issues_fetched"] += 1
+
+                        # Progress reporting every 10 issues
+                        if verbose and fetched % 10 == 0:
+                            if max_issues_per_repo:
+                                print(f"[stage1] GitHub progress: {fetched}/{max_issues_per_repo} issues processed", file=sys.stderr)
+                            else:
+                                print(f"[stage1] GitHub progress: {fetched} issues processed", file=sys.stderr)
+
+                        # Check if we've reached the maximum issues limit
+                        if max_issues_per_repo and fetched >= max_issues_per_repo:
+                            if verbose:
+                                print(f"[limit] Reached max issues limit ({max_issues_per_repo}) for {org}/{repo}", file=sys.stderr)
+                            break  # Break out of the issue processing loop
 
                     except Exception as e:
                         if verbose:
                             print(f"[error] Failed to process issue {issue.get('number', 'unknown')}: {e}", file=sys.stderr)
                         error_counts["issues_skipped"] += 1
                         continue  # Skip this issue and continue with next
+
+                # Check if we've reached the limit after processing this page
+                if max_issues_per_repo and fetched >= max_issues_per_repo:
+                    break  # Break out of the page fetching loop
 
                 if not issues["pageInfo"]["hasNextPage"]:
                     break
@@ -727,20 +749,20 @@ def fetch_repo_issues(org: str, repo: str, token: str, openai_api_key: str=None,
     for idx, r in enumerate(rows, 1):
         r["overall_ranking"] = idx
     
-    # Get top 100 issues for AI summary generation
-    top100_for_ai = rows[:100]
+    # Get top issues for AI summary generation (up to 100, or whatever was fetched if less)
+    top_issues_for_ai = rows[:100]
     
-    # STAGE 2: Generate AI summaries for top 100 issues only
+    # STAGE 2: Generate AI summaries for top-ranked issues only
     ai_failed_requests = []  # Track failed AI requests for retry
     
-    if openai_client and top100_for_ai:
+    if openai_client and top_issues_for_ai:
         if verbose:
-            print(f"[stage2] Generating AI summaries for top {len(top100_for_ai)} issues in {org}/{repo}", file=sys.stderr)
+            print(f"[stage2] Generating AI summaries for top {len(top_issues_for_ai)} issues in {org}/{repo}", file=sys.stderr)
         
-        for i, issue_row in enumerate(top100_for_ai, 1):
+        for i, issue_row in enumerate(top_issues_for_ai, 1):
             try:
                 if verbose and i % 10 == 0:  # Progress update every 10 issues
-                    print(f"[stage2] AI progress: {i}/{len(top100_for_ai)} summaries completed", file=sys.stderr)
+                    print(f"[stage2] AI progress: {i}/{len(top_issues_for_ai)} summaries completed", file=sys.stderr)
                 
                 ai_summary = generate_ai_summary(
                     openai_client, 
@@ -750,6 +772,7 @@ def fetch_repo_issues(org: str, repo: str, token: str, openai_api_key: str=None,
                     verbose
                 )
                 issue_row["ai_summary"] = ai_summary
+                stage_stats["stage2_ai_summaries_generated"] += 1
                 
             except Exception as e:
                 if verbose:
@@ -767,7 +790,7 @@ def fetch_repo_issues(org: str, repo: str, token: str, openai_api_key: str=None,
                 error_counts["ai_failed"] += 1
         
         if verbose:
-            print(f"[stage2] Completed AI summaries: {len(top100_for_ai) - len(ai_failed_requests)}/{len(top100_for_ai)} successful", file=sys.stderr)
+            print(f"[stage2] Completed AI summaries: {len(top_issues_for_ai) - len(ai_failed_requests)}/{len(top_issues_for_ai)} successful", file=sys.stderr)
     
     # Clean up internal data fields from all rows (not needed in final output)
     for row in rows:
@@ -974,6 +997,7 @@ def fetch_repo_issues(org: str, repo: str, token: str, openai_api_key: str=None,
                     ai_summary = generate_ai_summary(openai_client, req["issue"], req["comments"], req["reactions"], verbose)
                     req["issue_row"]["ai_summary"] = ai_summary
                     retry_success_counts["openai_summaries"] += 1
+                    stage_stats["stage2_ai_summaries_generated"] += 1
                 except:
                     remaining_ai_failures.append(req)
             
@@ -997,7 +1021,7 @@ def fetch_repo_issues(org: str, repo: str, token: str, openai_api_key: str=None,
             print("[summary] No errors encountered during processing", file=sys.stderr)
 
     # Issues are already sorted and ranked in Stage 1 - return results
-    return rows, error_counts, failed_requests
+    return rows, error_counts, failed_requests, stage_stats
 
 
 def write_repo_csv(repo_name: str, rows: list, verbose: bool=False):
@@ -1062,7 +1086,9 @@ def process_repositories(org: str, token: str, openai_api_key: str=None, include
         "repos_skipped_existing": 0, 
         "repos_failed": 0,
         "total_issues": 0,
-        "csv_files_written": 0
+        "csv_files_written": 0,
+        "stage1_issues_fetched": 0,
+        "stage2_ai_summaries_generated": 0
     }
 
     for i, repo in enumerate(repos, 1):
@@ -1073,6 +1099,9 @@ def process_repositories(org: str, token: str, openai_api_key: str=None, include
             if verbose:
                 print(f"[skip] ({i}/{len(repos)}) {org}/{repo} - output file {repo_filename} already exists", file=sys.stderr)
             total_stats["repos_skipped_existing"] += 1
+            
+            # Log skipped repository to results.log
+            logging.info(f"REPO_SKIPPED: {org}/{repo} - Output file {repo_filename} already exists")
             continue
 
         if verbose:
@@ -1080,7 +1109,7 @@ def process_repositories(org: str, token: str, openai_api_key: str=None, include
 
         try:
             # Process this repository
-            rows, error_counts, failed_requests = fetch_repo_issues(
+            rows, error_counts, failed_requests, stage_stats = fetch_repo_issues(
                 org=org, 
                 repo=repo, 
                 token=token, 
@@ -1095,6 +1124,9 @@ def process_repositories(org: str, token: str, openai_api_key: str=None, include
                 if verbose:
                     print(f"[warning] No issues found for {org}/{repo}", file=sys.stderr)
                 total_stats["repos_failed"] += 1
+                
+                # Log repository with no issues to results.log
+                logging.warning(f"REPO_NO_ISSUES: {org}/{repo} - No issues found")
                 continue
 
             # Write CSV for this repository
@@ -1103,12 +1135,20 @@ def process_repositories(org: str, token: str, openai_api_key: str=None, include
             if csv_success:
                 total_stats["csv_files_written"] += 1
                 total_stats["total_issues"] += len(rows)
+                total_stats["stage1_issues_fetched"] += stage_stats["stage1_issues_fetched"]
+                total_stats["stage2_ai_summaries_generated"] += stage_stats["stage2_ai_summaries_generated"]
                 if verbose:
                     print(f"[success] {org}/{repo}: {len(rows)} issues -> {filename}", file=sys.stderr)
+                
+                # Log successful repository processing to results.log
+                logging.info(f"REPO_SUCCESS: {org}/{repo} - Stage1: {stage_stats['stage1_issues_fetched']} issues fetched, Stage2: {stage_stats['stage2_ai_summaries_generated']} AI summaries, Total: {len(rows)} issues -> {filename}")
             else:
                 total_stats["repos_failed"] += 1
                 if verbose:
                     print(f"[error] Failed to write CSV for {org}/{repo}", file=sys.stderr)
+                
+                # Log failed repository processing to results.log
+                logging.warning(f"REPO_FAILED: {org}/{repo} - Failed to write CSV file")
 
             total_stats["repos_processed"] += 1
 
@@ -1116,6 +1156,9 @@ def process_repositories(org: str, token: str, openai_api_key: str=None, include
             if verbose:
                 print(f"[error] Failed to process repository {org}/{repo}: {e}", file=sys.stderr)
             total_stats["repos_failed"] += 1
+            
+            # Log repository processing failure to results.log
+            logging.error(f"REPO_ERROR: {org}/{repo} - Processing failed: {str(e)}")
             continue
 
     return total_stats
@@ -1136,7 +1179,7 @@ def fetch_all(org: str, token: str, openai_api_key: str=None, include_archived: 
             print(f"[legacy] Processing repository: {org}/{repo}", file=sys.stderr)
         
         try:
-            rows, error_counts, failed_requests = fetch_repo_issues(
+            rows, error_counts, failed_requests, stage_stats = fetch_repo_issues(
                 org=org, 
                 repo=repo, 
                 token=token, 
@@ -1178,6 +1221,23 @@ def main():
     ap.add_argument("--skip-existing", action="store_true", default=False,
                     help="Skip repositories that already have output CSV files")
     args = ap.parse_args()
+
+    # Setup logging to results.log file
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(message)s',
+        handlers=[
+            logging.FileHandler('results.log', mode='a', encoding='utf-8'),
+        ]
+    )
+    
+    # Suppress verbose HTTP request logs from OpenAI and related libraries
+    logging.getLogger("openai").setLevel(logging.WARNING)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    
+    # Log the start of processing
+    logging.info(f"=== Starting GitHub Issues Processing for {args.org} ===")
 
     token = os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
     if not token:
@@ -1236,14 +1296,22 @@ def main():
         print(f"  - Repositories processed: {stats['repos_processed']}", file=sys.stderr)
         print(f"  - Repositories skipped (existing): {stats['repos_skipped_existing']}", file=sys.stderr)
         print(f"  - Repositories failed: {stats['repos_failed']}", file=sys.stderr)
+        print(f"  - Stage 1: {stats['stage1_issues_fetched']} issues fetched from GitHub", file=sys.stderr)
+        print(f"  - Stage 2: {stats['stage2_ai_summaries_generated']} AI summaries generated", file=sys.stderr)
         print(f"  - Total issues collected: {stats['total_issues']}", file=sys.stderr)
         print(f"  - CSV files written: {stats['csv_files_written']}", file=sys.stderr)
 
+    # Log final summary to results.log
+    logging.info(f"=== Processing Complete for {args.org} ===")
+    logging.info(f"FINAL_SUMMARY: Repos processed: {stats['repos_processed']}, Repos skipped: {stats['repos_skipped_existing']}, Repos failed: {stats['repos_failed']}, Stage1 issues: {stats['stage1_issues_fetched']}, Stage2 summaries: {stats['stage2_ai_summaries_generated']}, Total issues: {stats['total_issues']}, CSV files: {stats['csv_files_written']}")
+
     if stats["csv_files_written"] == 0:
         print("ERROR: No CSV files were successfully written. Check your GitHub token and network connection.", file=sys.stderr)
+        logging.error(f"FINAL_RESULT: FAILURE - No CSV files written for {args.org}")
         return 1
     else:
         print(f"SUCCESS: Completed processing with {stats['csv_files_written']} CSV files written and {stats['total_issues']} total issues collected.")
+        logging.info(f"FINAL_RESULT: SUCCESS - {stats['csv_files_written']} CSV files written, {stats['total_issues']} total issues for {args.org}")
         return 0
 
 
