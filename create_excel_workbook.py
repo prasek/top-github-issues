@@ -222,10 +222,10 @@ def create_worksheet(workbook: Workbook, sheet_name: str, headers: List[str], ro
         except ValueError:
             pass
         
-        # Filter headers and create new structure for enhanced issue column
+        # Filter headers and create new structure with consistent column ordering
         if enhance_issues:
             # Remove issue_url and optionally separate issue fields
-            filtered_headers = []
+            temp_headers = []
             for h in headers:
                 if h == "issue_url":
                     continue
@@ -233,16 +233,52 @@ def create_worksheet(workbook: Workbook, sheet_name: str, headers: List[str], ro
                     # Skip separate issue fields if we don't already have combined "issue" column
                     continue
                 else:
-                    filtered_headers.append(h)
+                    temp_headers.append(h)
             
             # Add "issue" column if it wasn't already there
-            if "issue" not in filtered_headers:
+            if "issue" not in temp_headers:
                 # Insert "issue" column after "repo" or at the beginning
-                insert_pos = 1 if "repo" in filtered_headers else 0
-                filtered_headers.insert(insert_pos, "issue")
+                insert_pos = 1 if "repo" in temp_headers else 0
+                temp_headers.insert(insert_pos, "issue")
+            
+            # Reorder to ensure consistent column structure: [rank, repo, issue, ...]
+            filtered_headers = []
+            
+            # 1st column: rank (renamed from overall_ranking if present)
+            if "overall_ranking" in temp_headers:
+                filtered_headers.append("rank")
+            
+            # 2nd column: repo (always ensure repo is 2nd)
+            if "repo" in temp_headers:
+                filtered_headers.append("repo")
+            
+            # 3rd column: issue (if enhanced)
+            if "issue" in temp_headers:
+                filtered_headers.append("issue")
+            
+            # Add remaining columns in original order (skip overall_ranking as it's renamed to rank)
+            for h in temp_headers:
+                if h not in filtered_headers and h != "overall_ranking":
+                    filtered_headers.append(h)
         else:
-            # Just remove issue_url column
-            filtered_headers = [h for h in headers if h != "issue_url"]
+            # Just remove issue_url column and ensure repo is 2nd
+            temp_headers = [h for h in headers if h != "issue_url"]
+            
+            # Reorder to ensure consistent column structure
+            filtered_headers = []
+            
+            # 1st column: rank (renamed from overall_ranking if present)
+            if "overall_ranking" in temp_headers:
+                filtered_headers.append("rank")
+            
+            # 2nd column: repo (always ensure repo is 2nd)
+            if "repo" in temp_headers:
+                filtered_headers.append("repo")
+            
+            # Add remaining columns in original order (skip overall_ranking as it's renamed to rank)
+            for h in temp_headers:
+                if h not in filtered_headers and h != "overall_ranking":
+                    filtered_headers.append(h)
         
         # Find filtered column indices
         filtered_issue_col_idx = None
@@ -261,27 +297,29 @@ def create_worksheet(workbook: Workbook, sheet_name: str, headers: List[str], ro
         
         # Add data rows with enhanced issue column treatment
         for row_idx, row_data in enumerate(rows, 2):
-            # Filter and reorganize row data based on header structure
-            if enhance_issues:
-                # Build filtered row data with enhanced issue column
-                filtered_row_data = []
-                for header in filtered_headers:
-                    if header == "issue":
-                        # This will be handled specially below
-                        filtered_row_data.append("")
-                    elif header in headers:
-                        # Copy existing value
-                        original_idx = headers.index(header)
+            # Build filtered row data matching the reordered filtered_headers structure
+            filtered_row_data = []
+            
+            for header in filtered_headers:
+                if header == "issue":
+                    # This will be handled specially below with enhanced content
+                    filtered_row_data.append("")
+                elif header == "rank":
+                    # Map to original "overall_ranking" column
+                    if "overall_ranking" in headers:
+                        original_idx = headers.index("overall_ranking")
                         value = row_data[original_idx] if original_idx < len(row_data) else ""
                         filtered_row_data.append(value)
                     else:
                         filtered_row_data.append("")
-            else:
-                # Simple filtering (just remove issue_url)
-                filtered_row_data = []
-                for col_idx, cell_value in enumerate(row_data):
-                    if col_idx < len(headers) and headers[col_idx] != "issue_url":
-                        filtered_row_data.append(cell_value)
+                elif header in headers:
+                    # Copy existing value from original position
+                    original_idx = headers.index(header)
+                    value = row_data[original_idx] if original_idx < len(row_data) else ""
+                    filtered_row_data.append(value)
+                else:
+                    # Header not found in original data
+                    filtered_row_data.append("")
             
             # Add filtered row data to worksheet
             for col_idx, cell_value in enumerate(filtered_row_data, 1):
@@ -334,34 +372,40 @@ def create_worksheet(workbook: Workbook, sheet_name: str, headers: List[str], ro
                 if col == filtered_issue_col_idx and enhance_issues:
                     max_length = max(max_length, 60)  # Estimate for enhanced content
                 else:
-                    # Create filtered row for width calculation
+                    # Build filtered row data for width calculation using same logic as above
                     filtered_row = []
-                    if enhance_issues:
-                        for header in filtered_headers:
-                            if header == "issue":
-                                filtered_row.append("")  # Skip issue column for this calculation
-                            elif header in headers:
-                                original_idx = headers.index(header)
+                    for header in filtered_headers:
+                        if header == "issue":
+                            filtered_row.append("")  # Skip issue column for this calculation
+                        elif header == "rank":
+                            # Map to original "overall_ranking" column
+                            if "overall_ranking" in headers:
+                                original_idx = headers.index("overall_ranking")
                                 value = row[original_idx] if original_idx < len(row) else ""
                                 filtered_row.append(value)
                             else:
                                 filtered_row.append("")
-                    else:
-                        for idx, cell_value in enumerate(row):
-                            if idx < len(headers) and headers[idx] != "issue_url":
-                                filtered_row.append(cell_value)
+                        elif header in headers:
+                            original_idx = headers.index(header)
+                            value = row[original_idx] if original_idx < len(row) else ""
+                            filtered_row.append(value)
+                        else:
+                            filtered_row.append("")
                     
                     if col-1 < len(filtered_row) and filtered_row[col-1]:
                         max_length = max(max_length, len(str(filtered_row[col-1])))
             
-            # Set column width with reasonable limits (extra width for special columns)
+            # Set column width with specific widths for special columns
             if col == filtered_issue_col_idx:
-                # Issue column contains enhanced content with multiple lines, needs more width
-                adjusted_width = min(max(max_length + 2, 25), 100)
+                # Issue column: set to specific width of 715 pixels (converted to Excel units)
+                # Excel width units: 1 unit ≈ 7.5 pixels, so 715 pixels ≈ 95.3 units
+                adjusted_width = 95.3
             elif col == filtered_ai_summary_col_idx:
-                # AI summary column may contain multiple lines, needs more width
-                adjusted_width = min(max(max_length + 2, 20), 80)
+                # AI summary column: set to specific width of 1200 pixels (converted to Excel units)
+                # Excel width units: 1 unit ≈ 7.5 pixels, so 1200 pixels ≈ 160 units
+                adjusted_width = 160
             else:
+                # Other columns: use calculated width with reasonable limits
                 adjusted_width = min(max(max_length + 2, 8), 50)
             ws.column_dimensions[column_letter].width = adjusted_width
         
